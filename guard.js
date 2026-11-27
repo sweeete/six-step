@@ -35,6 +35,37 @@ function isTeammate(ctx, agent) {
   } catch { return false; }
 }
 
+// 硬门禁：verdict=复杂 时，必须真的派生了 teammate —— 直接查 agentTeams 的 durable roster，
+// 不再只信凭证里自报的 path。元任务例外（改预设本身，cordis.patch.yml:103）由凭证
+// team.mode='meta-exception' + reason 显式声明，留可审计痕迹，避免偷偷开后门。
+// 取不到团队服务时降级放行：既兼容单测 mock，也避免 guard 自身把正常会话卡死。
+function makeTeamGate(ctx) {
+  return function teamGate(agent, receipt) {
+    try {
+      if (receipt?.complexity?.verdict !== '复杂') return { ok: true };
+      const team = receipt?.team;
+      if (team?.mode === 'meta-exception') {
+        return (typeof team.reason === 'string' && team.reason.trim())
+          ? { ok: true }
+          : { ok: false, reason: 'meta-exception 元任务例外必须写明 reason（为何是在改预设本身）' };
+      }
+      const teams = (typeof ctx.get === 'function' ? ctx.get('agentTeams') : undefined) ?? ctx.agentTeams;
+      if (!teams || typeof teams.tryMembership !== 'function' || typeof teams.list !== 'function')
+        return { ok: true }; // 服务不可达 → 降级，不误拦
+      const membership = teams.tryMembership(agent);
+      const rows = membership ? teams.list(membership) : [];
+      const teammates = Array.isArray(rows) ? rows.filter((r) => r && r.role === 'teammate') : [];
+      if (teammates.length > 0) return { ok: true };
+      return {
+        ok: false,
+        reason: 'complexity.verdict=复杂 但 agentTeams 花名册里没有任何已启动的 teammate（实际是单干，没有真组队）',
+      };
+    } catch (error) {
+      return { ok: true }; // 探测本身出错 → 降级放行，guard 不制造新故障
+    }
+  };
+}
+
 function deepFreeze(o) {
   if (o && typeof o === 'object' && !Object.isFrozen(o)) {
     Object.freeze(o);
@@ -93,7 +124,7 @@ function missing(args) {
   return out;
 }
 
-function receiptTool(state) {
+function receiptTool(state, teamGate) {
   return {
     name: 'six_step_receipt',
     description:
@@ -101,6 +132,8 @@ function receiptTool(state) {
       '给出最终答复之前必须调用。须完整填写「①复杂度前置判定 / ②路径选择 / ③六步逐项状态 / ' +
       '④第 4 步子任务逐项执行与审计结果 / ⑤第 6 步审计 8 条清单 / ⑥任务是否圆满完成」。' +
       '任一子任务 passed=false 或 concluded 不为 true 都会被 guard 拦回重做（须带审计结果回第 1 步循环，直到圆满完成）。' +
+      '若 complexity.verdict=复杂，guard 会核验 agentTeams 花名册确实有已启动的 teammate（防止只声明组队却单干）；' +
+      '仅当任务是「改预设本身」的元任务例外时才可不组队，此时填 team.mode=meta-exception 并在 team.reason 写明理由。' +
       '这是内部凭证，不会作为答复正文呈现；每一步都要输出，七项状态全部必须 done（不可 skipped）。',
     parameters: {
       type: 'object', additionalProperties: false,
@@ -144,6 +177,14 @@ function receiptTool(state) {
         },
         audit: { type: 'array', items: { type: 'boolean' } },
         concluded: { type: 'boolean' },
+        team: {
+          type: 'object', additionalProperties: false,
+          required: ['mode'],
+          properties: {
+            mode: { type: 'string', enum: ['team', 'meta-exception'] },
+            reason: { type: 'string' },
+          },
+        },
       },
     },
     output: {
@@ -164,6 +205,11 @@ function receiptTool(state) {
         st.receipt = null;
         return Promise.resolve({ accepted: false, message: '六步凭证不完整，缺少：' + miss.join('、') + '。补全后重新调用。' });
       }
+      const gate = teamGate(exec?.agent, args);
+      if (!gate.ok) {
+        st.receipt = null;
+        return Promise.resolve({ accepted: false, message: '六步凭证被团队硬门禁拒绝：' + gate.reason + '。请真用 subagent 派生 teammate 走完团队路径后重新提交；若确属改预设本身的元任务例外，填 team.mode=meta-exception 并写明 reason。' });
+      }
       st.receipt = args;
       return Promise.resolve({ accepted: true, message: '六步执行凭证已登记，任务圆满完成，允许给出最终答复。' });
     },
@@ -173,8 +219,9 @@ function receiptTool(state) {
 export function apply(ctx) {
   const state = new WeakMap();
   const warn = (msg) => { try { ctx.logger?.warn?.('[six-step-guard] ' + msg); } catch {} };
+  const teamGate = makeTeamGate(ctx);
 
-  ctx.tools.register(receiptTool(state));
+  ctx.tools.register(receiptTool(state, teamGate));
 
   // 真实用户输入开启新一轮：清空上一轮的凭证与重做计数。注入的拦截消息
   // source.kind = six-step-guard，不会触发重置，重做次数得以跨 step 保留。
@@ -200,7 +247,12 @@ export function apply(ctx) {
         const fb = state.get(FALLBACK);
         if (fb?.receipt) { st.receipt = fb.receipt; fb.receipt = null; }
       }
-      if (st.receipt) { st.receipt = null; st.retries = 0; return; }
+      // 兜底认领后再次过团队门禁：即使凭证是在 exec.agent 缺失时登记的，收工这一刻仍核验花名册。
+      if (st.receipt) {
+        const gate = teamGate(agent, st.receipt);
+        if (gate.ok) { st.receipt = null; st.retries = 0; return; }
+        st.receipt = null; // 门禁不通过 → 当作无凭证拦回重做
+      }
       // 无重做次数上限：缺凭证就一直拦回，直到提交完整凭证才允许收工（与方法论循环对齐）。
       st.retries += 1;
       agent.steer(notice(
@@ -210,6 +262,8 @@ export function apply(ctx) {
         '5执行（给出每个子任务的执行结果）→ 6审计（给出每个子任务的审计结果，8 条清单逐项勾选）。' +
         '若审计不满足，带审计结果回第 1 步循环，直到任务圆满完成；' +
         '然后在最终答复前调用 six_step_receipt 把每一环结果填全（subtasks 逐项 passed=true、concluded=true）。' +
+        '若判定为复杂，必须真的用 subagent 派生 teammate 走完团队路径（guard 会核验 agentTeams 花名册）；' +
+        '若确属改预设本身的元任务例外，须在凭证 team.mode=meta-exception 写明 reason。' +
         '这是第 ' + st.retries + ' 次拦截（无次数上限，直到任务圆满完成）。',
         'six-step receipt required · retry ' + st.retries
       ));
