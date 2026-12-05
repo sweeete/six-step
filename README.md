@@ -33,26 +33,32 @@
 
 ---
 
-## 安装（两种）
+## 安装（三种）
 
-### A. 从本 GitHub 仓库直接装（推荐分发方式）
+### A. 从 npm registry 装（推荐分发方式）
 
 ```bash
 # 在 DSH 里执行（或对应 CLI）：
-install_bundle git+https://github.com/sweeete/six-step.git
+install_bundle dsh-six-step
 ```
 
 装好后进入 DSH 设置，把 **preset** 选为 `six-step`（本预设 id）；之后新会话即走六步思考。
 
-### B. 本地路径
+### B. 从本 GitHub 仓库直接装
+
+```bash
+install_bundle git+https://github.com/sweeete/six-step.git
+```
+
+### C. 本地路径
 
 ```bash
 install_bundle /absolute/path/to/six-step
 ```
 
-> 安装硬门槛：`guard.js` + `cordis.patch.yml` 随包、且 `package.json` 的 `name` 必须与 `cordis.patch.yml` 里 `six-step-guard` 那一行的 `name` **逐字一致**（否则 guard 不加载）。本仓库两者均为 `@local/dsh-six-step-preset`，已对齐。
+> 安装硬门槛：`guard.js` + `cordis.patch.yml` 随包、且 `package.json` 的 `name` 必须与 `cordis.patch.yml` 里 `six-step-guard` 那一行的 `name` **逐字一致**（否则 guard 不加载）。本仓库两者均为 `dsh-six-step`，已对齐。
 >
-> 注意：本仓库 `version` 为 `1.0.0`，与 DSH 运行时（`@deepseek-ai/dsh-app-boot` `0.2.2-rc.1`）不要求强制对齐即可普通安装；若要进官方 catalog 则需对齐并改用 `@deepseek-ai/dsh-*` 命名空间（需上游 PR）。
+> 注意：本仓库 `version` 为 `1.3.0`，与 DSH 运行时（`@deepseek-ai/dsh-app-boot` `0.2.2-rc.1`）不要求强制对齐即可普通安装；若要进官方 catalog 则需对齐并改用 `@deepseek-ai/dsh-*` 命名空间（需上游 PR）。
 
 ---
 

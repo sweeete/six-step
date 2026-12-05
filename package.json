@@ -1,5 +1,5 @@
 {
-  "name": "@local/dsh-six-step-preset",
+  "name": "dsh-six-step",
   "version": "1.3.0",
   "type": "module",
   "main": "./guard.js",
