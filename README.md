@@ -58,7 +58,7 @@ install_bundle /absolute/path/to/six-step
 
 > 安装硬门槛：`guard.js` + `cordis.patch.yml` 随包、且 `package.json` 的 `name` 必须与 `cordis.patch.yml` 里 `six-step-guard` 那一行的 `name` **逐字一致**（否则 guard 不加载）。本仓库两者均为 `dsh-six-step`，已对齐。
 >
-> 注意：本仓库 `version` 为 `1.3.0`，与 DSH 运行时（`@deepseek-ai/dsh-app-boot` `0.2.2-rc.1`）不要求强制对齐即可普通安装；若要进官方 catalog 则需对齐并改用 `@deepseek-ai/dsh-*` 命名空间（需上游 PR）。
+> 注意：本仓库 `version` 为 `1.3.1`，与 DSH 运行时（`@deepseek-ai/dsh-app-boot` `0.2.2-rc.1`）不要求强制对齐即可普通安装；若要进官方 catalog 则需对齐并改用 `@deepseek-ai/dsh-*` 命名空间（需上游 PR）。
 
 ---
 
