@@ -1,35 +1,48 @@
 # six-step · 六步思考 agent 预设（DSH 插件 / 可安装 bundle）
 
-把「六步思考」做成 **DeepSeek Harness (DSH)** 的一个可安装预设（preset / bundle）。
+把「六步思考」做成 **DeepSeek Harness (DSH)** 的一个可安装预设（preset / bundle）。当前版本：**v1.4.0**。
 
-> 本仓库是分发副本。DSH 打开会话时会把这里的 `cordis.patch.yml`（persona + 团队编排）和 `guard.js`（执行完整性守卫）注入 agent，使其**强制**按六步思考走完每一步、并提交执行凭证。
+> 本仓库是分发副本。DSH 打开会话时会把这里的 `cordis.patch.yml`（persona + 团队编排）和 `guard.js`（执行完整性与安全守卫）注入 agent，使其按六步思考走完每一步、并提交具实证依据的执行凭证。
 
 ---
 
 ## 六步是什么
 
-每一步的思考结果都必须输出给主人，审计不通过就带结果回第 1 步循环，直到任务圆满完成：
+每一步的思考结果都必须输出给主人，审计不通过就带结果回第 1 步循环，直到任务圆满完成（连续满 3 轮触发软熔断交由主人拍板）：
 
 | 步 | 名称 | 必须回答 / 产出 |
 |:-:|:--|:--|
 | 1 | **是什么** | 把输入逐字拆解（每个词、每句话），字面事实 + 潜台词 |
 | 2 | **为什么** | 主人的动机、真实意图、判据 |
-| 3 | **怎么做** | 执行方案 + 完成标准 |
+| 3 | **怎么做** | 执行方案 + 完成标准（含删除双闸与防误删设计） |
 | 4 | **任务划分** | 把方案拆成简单子任务（输入 / 输出与验收 / 依赖） |
-| 5 | **执行** | 逐子任务动手并给出执行结果 |
-| 6 | **审计** | 逐子任务按 8 条清单审计；不达标 → 带结果回第 1 步循环 |
+| 5 | **执行** | 逐子任务动手并给出客观执行结果 |
+| 6 | **审计** | 逐子任务按 8 条清单审计（第 8 条支持 `n/a`）；不达标 → 带结果回第 1 步循环 |
 
-轻量问题（不满足「复杂」判定）单 agent 照走六步（从简）；复杂问题（verdict=复杂）由 **Lead** 领导 6 个具名 teammate（`six-what` / `six-why` / `six-how` / `six-divide` / `six-execute` / `six-audit`）严格串行、压缩接力完成，Lead 只派发、压缩转达、给结果。
+## v1.4.0 核心强化（7 项实战优化）
 
-## 执行完整性守卫（guard.js）
+1. **🟢 轻量折叠不刷屏**：轻量路径照走六步，可将复杂度判定与 1–6 步思考过程包进 `<details>` 折叠块，正文直接给出清晰答复。
+2. **双档团队模式（`team-3` / `team-6`）**：
+   - **默认推荐 `team-3`（3 阶段精简团队 · 三权分立）**：`six-plan`（连贯完成 1–4 步）→ `six-execute`（执行）→ `six-audit`（独立审计），砍半冷启动开销与压缩失真。
+   - **满编 `team-6`（6 角色满编）**：`six-what` → `six-why` → `six-how` → `six-divide` → `six-execute` → `six-audit`，适合超大型跨模块架构任务。
+3. **独立审计真核验（`guard.js`）**：复杂任务（`verdict="复杂"` 且非 `meta-exception`）必须真正派生/复用过独立审计员 `six-audit`；且 `subtasks[].audit` 须 ≥8 字写明具体核验依据，禁止只填 `"ok"`/`"通过"` 等空泛词。
+4. **删除双闸 & PowerShell 陷阱代码硬拦截（`tools/pre-execute`）**：对 `pwsh`/`bash` 工具调用在代码层直接检查——未加 `.Count -gt 1` 保护的 `$a[1..($a.Count-1)]`、`$pid =`、`; elseif` 直接 **`deny`**；检测到 `Remove-Item`/`Move-Item`/`rm`/`del`/`git rm`/`fs.rm` 等删除/移动命令强制弹出 **`ask`** 确认。
+5. **3 轮软熔断 + 人工接管阀**：`agent/turn-stopping` 连续拦截满 **3 轮**（可通过 `config.maxRetries` 或环境变量 `SIX_STEP_MAX_RETRIES` 调整）自动触发软熔断，引导 Agent 汇报卡点与 2–3 个选项由主人拍板后干净收工。
+6. **子智能体模型分层路由**：借助预设内 `tool-subagent` 的 `modelSelection` 与 `list_subagent_models`，`six-what` / `six-divide` / 常规 `six-why` 优先选轻量/快速模型降本提速，`six-plan` / `six-how` / `six-execute` / `six-audit` 继承主模型保精度。
+7. **审计第 8 条支持 `"n/a"`**：纯咨询/无需持久化落盘的任务，在 `audit[7]` 可诚实填写 `"n/a"`（前 7 条仍须全为 `true`）。
 
-`guard.js` 注册 `six_step_receipt` 工具 + 两个钩子，保证**形式完整性**（不验证推理真实性）：
+---
 
-- `agent/pre-step`：每真实用户消息重置状态（新一轮重新走六步）。
-- `agent/turn-stopping`：最终答复前**必须**提交六步凭证；缺凭证就 `agent.steer()` 拉回重做，**无次数上限**。
-- 子 agent（teammate）只做单步、交不出完整凭证，由 `isTeammate()` 豁免放行。
+## 执行完整性与安全守卫（`guard.js`）
 
-凭证字段：`complexity / path / steps(七项全 done) / subtasks(全 passed=true) / audit(8 条全 true) / concluded=true`。
+`guard.js` 注册 `six_step_receipt` 工具 + 4 个 Cordis 钩子（零外部依赖，仅 `node:crypto`）：
+
+- `tools/pre-execute`：拦截 PowerShell 致命陷阱（`deny`）与删除/移动命令（`ask`）。
+- `tools/result`：追踪本轮真实派生/复用的子智能体及独立审计员 `six-audit`。
+- `agent/pre-step`：每真实用户消息重置本轮凭证、拦截计数与熔断标志。
+- `agent/turn-stopping`：最终答复前必须提交完整凭证且通过真审计门禁；缺凭证拦回重做，连续满 3 轮触发软熔断；子智能体由 `isTeammate()` 自动豁免放行。
+
+凭证字段：`complexity / path / steps(七项全 done) / subtasks(全 passed=true 且 audit 具实证依据) / audit(前7条全 true，第8条 true 或 "n/a") / concluded=true / team(可选 team-3/team-6/meta-exception)`。
 
 ---
 
@@ -58,7 +71,7 @@ install_bundle /absolute/path/to/six-step
 
 > 安装硬门槛：`guard.js` + `cordis.patch.yml` 随包、且 `package.json` 的 `name` 必须与 `cordis.patch.yml` 里 `six-step-guard` 那一行的 `name` **逐字一致**（否则 guard 不加载）。本仓库两者均为 `dsh-six-step`，已对齐。
 >
-> 注意：本仓库 `version` 为 `1.3.1`，与 DSH 运行时（`@deepseek-ai/dsh-app-boot` `0.2.2-rc.1`）不要求强制对齐即可普通安装；若要进官方 catalog 则需对齐并改用 `@deepseek-ai/dsh-*` 命名空间（需上游 PR）。
+> 注意：本仓库 `version` 为 `1.4.0`，与 DSH 运行时（`@deepseek-ai/dsh-app-boot` `0.2.2-rc.5`）不要求强制对齐即可普通安装；若要进官方 catalog 则需对齐并改用 `@deepseek-ai/dsh-*` 命名空间（需上游 PR）。
 
 ---
 
@@ -66,8 +79,8 @@ install_bundle /absolute/path/to/six-step
 
 | 文件 | 作用 |
 |:--|:--|
-| `cordis.patch.yml` | persona（六步铁律 + 团队编排）+ preset 定义 |
-| `guard.js` | 执行完整性守卫（零外部依赖，仅 `node:crypto`） |
+| `cordis.patch.yml` | persona（六步铁律 + 双档团队编排 + 模型分层）+ preset 定义 |
+| `guard.js` | 执行完整性与安全守卫（零外部依赖，仅 `node:crypto`） |
 | `package.json` | bundle 元数据（`dsh.bundle.patch` → cordis.patch.yml） |
 | `README.md` | 本说明 |
 | `LICENSE` | MIT |

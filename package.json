@@ -1,6 +1,6 @@
 {
   "name": "dsh-six-step",
-  "version": "1.3.1",
+  "version": "1.4.0",
   "type": "module",
   "main": "./guard.js",
   "exports": {
@@ -9,7 +9,7 @@
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
-  "description": "六步思考 agent preset (是什么→为什么→怎么做→任务划分→执行→审计, every step output, audit loops back to step 1 until complete) with an execution-completeness guard; for complex tasks the Lead orchestrates six named teammates in strict serial order, compressing every piece of info passing through the Lead before relaying it (self-contained; no length caps on the teammates' own thinking), with very fine-grained task division and unlimited audit loops (simple tasks unchanged); in the standard flow the Lead stays light — only dispatch, output each teammate's reply as a compressed summary to the owner, then give the final result, never writing the six steps' thinking itself (heavy work is all done by sub-agents); meta-task edits to this preset stay single-agent with no team.",
+  "description": "六步思考 agent preset v1.4.0 (是什么→为什么→怎么做→任务划分→执行→审计): 含轻量折叠输出、team-3/team-6 双档团队与模型分层、独立审计员 six-audit 真核验、tools/pre-execute 删除/PS陷阱代码硬拦截、3轮软熔断人工接管与审计第8条 n/a 支持; meta-task edits to this preset stay single-agent with no team.",
   "license": "MIT",
   "author": "sweeete",
   "repository": {
