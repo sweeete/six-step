@@ -1,6 +1,6 @@
 # six-step · 六步思考 agent 预设（DSH 插件 / 可安装 bundle）
 
-把「六步思考」做成 **DeepSeek Harness (DSH)** 的一个可安装预设（preset / bundle）。当前版本：**v1.4.0**。
+把「六步思考」做成 **DeepSeek Harness (DSH)** 的一个可安装预设（preset / bundle）。当前版本：**v1.4.1**。
 
 > 本仓库是分发副本。DSH 打开会话时会把这里的 `cordis.patch.yml`（persona + 团队编排）和 `guard.js`（执行完整性与安全守卫）注入 agent，使其按六步思考走完每一步、并提交具实证依据的执行凭证。
 
@@ -30,6 +30,25 @@
 5. **3 轮软熔断 + 人工接管阀**：`agent/turn-stopping` 连续拦截满 **3 轮**（可通过 `config.maxRetries` 或环境变量 `SIX_STEP_MAX_RETRIES` 调整）自动触发软熔断，引导 Agent 汇报卡点与 2–3 个选项由主人拍板后干净收工。
 6. **子智能体模型分层路由**：借助预设内 `tool-subagent` 的 `modelSelection` 与 `list_subagent_models`，`six-what` / `six-divide` / 常规 `six-why` 优先选轻量/快速模型降本提速，`six-plan` / `six-how` / `six-execute` / `six-audit` 继承主模型保精度。
 7. **审计第 8 条支持 `"n/a"`**：纯咨询/无需持久化落盘的任务，在 `audit[7]` 可诚实填写 `"n/a"`（前 7 条仍须全为 `true`）。
+
+---
+
+## 更新说明（Changelog）
+
+### v1.4.1 · 2026-12-28
+
+**修复（兼容 DSH 0.4.0-rc.1 预设结构）**
+
+- 移除 `delegation` 分组（`cordis:group` + `isolate: workflowEngine: true`）及其中已不存在的 `@deepseek-ai/dsh-workflow-ptc` / `@deepseek-ai/dsh-tool-workflow` 包引用——旧配置在 DSH 0.4.0-rc.1 下因找不到这两个包而无法挂载预设。
+- subagent 相关三项改为顶层配置，与官方 `standard.patch.yml` 一致：
+  - `tool-subagent-control`（`interrupt: false`，不注册 `interrupt_agent` 工具）
+  - `tool-subagent`（`provider: spawn`，`modelSelection` / `modelDiscovery` 保持开启）
+  - `tool-subagent-fork`（`provider: fork`）
+- 除上述插件配置外无其他行为变更；`guard.js` 与六步规则文本未改动。
+
+### v1.4.0 · 2026-12-17
+
+- 轻量折叠输出、team-3/team-6 双档团队与模型分层、独立审计员 `six-audit` 真核验、删除 / PowerShell 陷阱代码硬拦截、3 轮软熔断与人工接管、审计第 8 条支持 `n/a`。
 
 ---
 
@@ -71,7 +90,7 @@ install_bundle /absolute/path/to/six-step
 
 > 安装硬门槛：`guard.js` + `cordis.patch.yml` 随包、且 `package.json` 的 `name` 必须与 `cordis.patch.yml` 里 `six-step-guard` 那一行的 `name` **逐字一致**（否则 guard 不加载）。本仓库两者均为 `dsh-six-step`，已对齐。
 >
-> 注意：本仓库 `version` 为 `1.4.0`，与 DSH 运行时（`@deepseek-ai/dsh-app-boot` `0.2.2-rc.5`）不要求强制对齐即可普通安装；若要进官方 catalog 则需对齐并改用 `@deepseek-ai/dsh-*` 命名空间（需上游 PR）。
+> 注意：本仓库 `version` 为 `1.4.1`，与 DSH 运行时（`@deepseek-ai/dsh-app-boot` `0.2.2-rc.5`）不要求强制对齐即可普通安装；若要进官方 catalog 则需对齐并改用 `@deepseek-ai/dsh-*` 命名空间（需上游 PR）。
 
 ---
 
