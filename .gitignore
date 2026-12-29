@@ -7,3 +7,6 @@ Thumbs.db
 # working drafts (not part of the distributed bundle)
 _tmp/
 *.tmp
+
+# local-only notes (never committed)
+目录说明.md
