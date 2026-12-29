@@ -1,5 +1,7 @@
 # six-step · 六步思考 agent 预设（DSH 插件 / 可安装 bundle）
 
+![six-step 六步思考总览](./assets/01-hero-overview.png)
+
 把「六步思考」做成 **DeepSeek Harness (DSH)** 的一个可安装预设（preset / bundle）。当前版本：**v1.4.1**。
 
 > 本仓库是分发副本。DSH 打开会话时会把这里的 `cordis.patch.yml`（persona + 团队编排）和 `guard.js`（执行完整性与安全守卫）注入 agent，使其按六步思考走完每一步、并提交具实证依据的执行凭证。
@@ -19,6 +21,8 @@
 | 5 | **执行** | 逐子任务动手并给出客观执行结果 |
 | 6 | **审计** | 逐子任务按 8 条清单审计（第 8 条支持 `n/a`）；不达标 → 带结果回第 1 步循环 |
 
+![六步思考完整数据流与执行闭环](./assets/02-workflow-dataflow.png)
+
 ## v1.4.0 核心强化（7 项实战优化）
 
 1. **🟢 轻量折叠不刷屏**：轻量路径照走六步，可将复杂度判定与 1–6 步思考过程包进 `<details>` 折叠块，正文直接给出清晰答复。
@@ -30,6 +34,10 @@
 5. **3 轮软熔断 + 人工接管阀**：`agent/turn-stopping` 连续拦截满 **3 轮**（可通过 `config.maxRetries` 或环境变量 `SIX_STEP_MAX_RETRIES` 调整）自动触发软熔断，引导 Agent 汇报卡点与 2–3 个选项由主人拍板后干净收工。
 6. **子智能体模型分层路由**：借助预设内 `tool-subagent` 的 `modelSelection` 与 `list_subagent_models`，`six-what` / `six-divide` / 常规 `six-why` 优先选轻量/快速模型降本提速，`six-plan` / `six-how` / `six-execute` / `six-audit` 继承主模型保精度。
 7. **审计第 8 条支持 `"n/a"`**：纯咨询/无需持久化落盘的任务，在 `audit[7]` 可诚实填写 `"n/a"`（前 7 条仍须全为 `true`）。
+
+### 智能体团队分工与压缩接力
+
+![复杂任务智能体团队分工与压缩接力](./assets/03-agent-team-roles.png)
 
 ---
 
@@ -53,6 +61,8 @@
 ---
 
 ## 执行完整性与安全守卫（`guard.js`）
+
+![guard.js 四重运行时安全与完整性守卫](./assets/04-guard-architecture.png)
 
 `guard.js` 注册 `six_step_receipt` 工具 + 4 个 Cordis 钩子（零外部依赖，仅 `node:crypto`）：
 
@@ -102,6 +112,7 @@ install_bundle /absolute/path/to/six-step
 | `guard.js` | 执行完整性与安全守卫（零外部依赖，仅 `node:crypto`） |
 | `package.json` | bundle 元数据（`dsh.bundle.patch` → cordis.patch.yml） |
 | `README.md` | 本说明 |
+| `assets/` | README 可视化架构配图（总览、数据流、团队分工、守卫架构） |
 | `LICENSE` | MIT |
 
 ---
