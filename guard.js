@@ -1,22 +1,44 @@
-// 六步思考 · 执行完整性 guard（v1.4.0 · 7 项优化增强版）
+// 六步思考 · 执行完整性、策略守卫与角色模型路由 guard（v1.5.0）
 // 六步：1是什么 → 2为什么 → 3怎么做 → 4任务划分 → 5执行 → 6审计（每步输出，审计不通过带结果回 1 循环，直到圆满完成）。
 // 挂进 preset-six-step 的 config.plugins：作用域自动限定到选中「六步思考」预设的 agent。
 // 机制：
 // 1. 模型在最终答复之前必须调用 six_step_receipt 提交一份「六步凭证」；
-// 2. 真审计门禁：complexity.verdict=复杂 时强制核验本轮确实派生/复用了独立审计员 six-audit（或元任务例外）；
-//    且 subtasks[].audit 须 >= 8 字写明具体核验依据，禁止只填 ok/通过等空泛词；
-// 3. 第 8 条「落地留痕」支持 true 或 "n/a"（纯咨询/无需落盘任务）；
-// 4. tools/pre-execute 代码级硬拦截：PowerShell 切片陷阱 / $pid= / ; elseif 直接 deny；删除/移动命令弹出 ask 确认；
-// 5. 轮次收工（agent/turn-stopping）缺凭证或未过门禁时拦回重做，连续满 maxRetries（默认 3）次触发软熔断交由主人拍板。
-// 零 @deepseek-ai/* 静态依赖：只用 node:crypto + cordis 注入的 tools 服务 + ctx.logger。
+// 2. 真审计门禁：complexity.verdict=复杂 时强制核验本轮确实派生/复用了独立审计员 six-audit（或元任务例外），
+//    支持 strict 硬拦截 / warn 告警放行；subtasks[].audit 须 >= minAuditLength（默认 8 字）写明具体核验依据；
+//    若启用扩展审计清单（customAuditItems，第 9+ 条），同步校验 customAudit 逐条实证；
+// 3. 安全关键词强制升级核验：扫描本轮用户消息命中生效安全词，防误判简单路径；
+// 4. tools/pre-execute 代码级硬拦截：PS 致命陷阱(deny) > 自定义黑名单正则(deny) > 受保护路径(Shell+FS写改删均deny) > deleteGuardMode(ask/deny/off)；
+// 5. tools/execute 角色模型路由与角色指令注入：实时读取全局配置 + 项目级 .six-step.json（安全单调合并），
+//    按 7 类角色自动应用模型与 roleExtraPrompts / customAuditItems，未配置严格跟随 Lead 且防全局 defaultModel 劫持；
+// 6. systemPrompt.context：仅对顶层 Lead 注入单条完整运行时策略摘要（name: 'six-step:role-models', order: 121）；
+// 7. 轮次收工（agent/turn-stopping）动态按生效 maxRetries（默认 3）触发软熔断交由主人拍板；
+// 8. 全链路脱敏诊断日志（最近 50 条 Ring Buffer，严禁写入 prompt 正文或密钥）。
+// 零 @deepseek-ai/* 静态依赖：只用 Node 内置模块 + 同包模块 + cordis 注入服务。
 import { randomUUID } from 'node:crypto';
+import {
+  SixStepSettingsStore,
+  getRoleModel,
+  resolveSixStepRole,
+} from './settings-store.js';
+import {
+  SixStepDiagnosticsStore,
+  defaultDiagnosticsPath,
+} from './diagnostics-store.js';
+import {
+  WorkspaceConfigLoader,
+  buildSubagentPromptInjection,
+  evaluatePreExecutePolicy,
+  findMatchedSafetyKeywords,
+  formatRuntimePromptSummary,
+  mergeWorkspaceSettings,
+  resolveWorkspaceDir,
+} from './policy-engine.js';
 
 export const name = 'six-step-guard';
 export const inject = ['tools'];
 
 const GUARD_SOURCE = { kind: 'six-step-guard' };
 const FALLBACK = {};
-const SHELL_TOOL_NAMES = new Set(['pwsh', 'bash', 'pwsh_persistent', 'bash_persistent']);
 const TRIVIAL_AUDIT_FILLERS = new Set([
   'ok',
   'pass',
@@ -33,6 +55,40 @@ const TRIVIAL_AUDIT_FILLERS = new Set([
   '达标',
 ]);
 
+// 系统/控制级错误代码：严禁吞错或降级回退，必须原样抛出交由上层处理。
+const SYSTEM_CONTROL_ERROR_CODES = new Set([
+  'CANCELLED',
+  'ABORTED',
+  'ABORTED_BEFORE_DISPATCH',
+  'DEPTH_EXCEEDED',
+  'INVALID_DEPTH',
+  'UNAUTHORIZED',
+  'DUPLICATE_NAME',
+  'DUPLICATE_AGENT_NAME',
+  'DUPLICATE_CHILD',
+  'INVALID_AGENT_NAME',
+  'PROVIDER_CHANGED',
+  'NO_PROVIDER',
+  'UNSUPPORTED_CAPABILITY',
+  'ACTIVATION_LIMIT_REACHED',
+  'ACTIVATION_CLOSING',
+  'ACTIVATION_TEARDOWN_FAILED',
+  'DRAINING',
+  'CONTINUATION_UNAVAILABLE',
+  'PERSISTENCE_UNAVAILABLE',
+  'PERSISTENCE_UNCONFIRMED',
+  'WORKING_DIRECTORY_UNAVAILABLE',
+  'EXEC_HOSTS_UNAVAILABLE',
+  'EXEC_HOST_CWD_UNSUPPORTED',
+  'PRESET_UNAVAILABLE',
+  'PRESET_SELECTION_DISABLED',
+  'PRESET_NOT_ALLOWED',
+  'INVALID_CWD',
+  'TOOL_CONTEXT_UNAVAILABLE',
+  'INVALID_TOOL_COMPOSITION',
+  'UNKNOWN_TOOL',
+]);
+
 // 工具执行与轮次事件必须落到同一个状态槽；极端情况下 exec.agent 缺失时用共享兜底槽。
 const keyOf = (agent) => (agent && typeof agent === 'object' ? agent : FALLBACK);
 
@@ -46,6 +102,9 @@ function defaultSlot() {
     everSpawnedAudit: false,
     reusedSubagentThisTurn: false,
     invokedAuditThisTurn: false,
+    matchedSafetyKeywords: [],
+    warnedTeamGateThisTurn: false,
+    loggedWorkspaceIssues: new Set(),
   };
 }
 
@@ -60,7 +119,7 @@ function getSlot(state, key) {
 
 // 复杂任务下 Lead 会派生子智能体各做分工；子智能体继承本预设与 guard，
 // 但只做单步或部分步骤、无法提交「完整六步凭证」，故收工时对其直接放行，强制仍只作用于顶层 Lead。
-// 同时兼容 DSH 0.3.x（origin === 'subagent' 与 ctx.subagents.rootOf）和旧版（agentTeams / parentSession）。
+// 同时兼容 DSH 0.3.x / 0.4.x（origin === 'subagent' 与 ctx.subagents.rootOf）和旧版（agentTeams / parentSession）。
 function isTeammate(ctx, agent) {
   try {
     if (agent?.session?.header?.origin === 'subagent') return true;
@@ -108,6 +167,89 @@ function isAuditSendMessage(args, everSpawnedAudit) {
     if (/six-audit|【AUDIT】|审计/i.test(msg)) return true;
   }
   return false;
+}
+
+function isSystemControlError(error, signal) {
+  if (signal?.aborted) return true;
+  if (!error || typeof error !== 'object') return false;
+  if (error.name === 'AbortError' || error.name === 'SubagentDepthError') return true;
+  const code = typeof error.code === 'string' ? error.code : '';
+  if (code && SYSTEM_CONTROL_ERROR_CODES.has(code)) return true;
+  return false;
+}
+
+function hasExplicitModelRequest(args) {
+  if (!args || typeof args !== 'object') return false;
+  return (
+    (typeof args.provider === 'string' && args.provider.trim().length > 0) ||
+    (typeof args.model === 'string' && args.model.trim().length > 0) ||
+    (typeof args.reasoning_effort === 'string' && args.reasoning_effort.trim().length > 0)
+  );
+}
+
+// P1-3：在显式指定模型且需注入角色指令/扩展审计项时，严格复用 DSH tool-subagent 白名单与完整性规则，绝不绕过模型安全策略。
+function canSafelyStartExplicitModel(ctx, parent, explicitProvider, explicitModel) {
+  if (!explicitProvider || !explicitModel || !parent) return false;
+
+  let parentCur = null;
+  try {
+    parentCur = parent?.model?.current?.() ?? null;
+  } catch {}
+  const matchesParent = Boolean(
+    parentCur &&
+    typeof parentCur.provider === 'string' &&
+    typeof parentCur.model === 'string' &&
+    parentCur.provider.trim() === explicitProvider &&
+    parentCur.model.trim() === explicitModel
+  );
+
+  let allowedRoutes = null;
+  try {
+    const modelSel =
+      (typeof ctx.get === 'function' ? ctx.get('subagentModelSelection') : undefined)
+      ?? ctx.subagentModelSelection;
+    if (modelSel) {
+      const raw =
+        typeof modelSel.allowedRoutes === 'function'
+          ? modelSel.allowedRoutes()
+          : modelSel.allowedRoutes;
+      if (Array.isArray(raw)) {
+        allowedRoutes = raw;
+      }
+    }
+  } catch {}
+
+  if (Array.isArray(allowedRoutes) && allowedRoutes.length > 0) {
+    if (matchesParent) return true;
+    return allowedRoutes.some(
+      (r) =>
+        r &&
+        typeof r === 'object' &&
+        typeof r.provider === 'string' &&
+        typeof r.model === 'string' &&
+        r.provider.trim() === explicitProvider &&
+        r.model.trim() === explicitModel
+    );
+  }
+
+  return matchesParent;
+}
+
+function extractMessageText(message) {
+  if (!message || typeof message !== 'object') return '';
+  if (typeof message.content === 'string') return message.content;
+  if (typeof message.text === 'string') return message.text;
+  if (Array.isArray(message.content)) {
+    const parts = [];
+    for (const block of message.content) {
+      if (typeof block === 'string') parts.push(block);
+      else if (block && typeof block === 'object' && typeof block.text === 'string') {
+        parts.push(block.text);
+      }
+    }
+    return parts.join('\n');
+  }
+  return '';
 }
 
 // 真审计硬门禁：verdict=复杂 时，必须真的派生了子智能体且由独立审计员 six-audit 完成审计。
@@ -192,20 +334,27 @@ function notice(text, summary) {
   });
 }
 
-function isMeaningfulAuditText(text) {
+function isMeaningfulAuditText(text, minLength = 8) {
   if (typeof text !== 'string') return false;
   const trimmed = text.trim();
-  if (trimmed.length < 8) return false;
+  const minLen = Number.isInteger(minLength) ? Math.max(4, Math.min(30, minLength)) : 8;
+  if (trimmed.length < minLen) return false;
   const normalized = trimmed.toLowerCase().replace(/[。！!.,，\s]+/g, '');
   if (TRIVIAL_AUDIT_FILLERS.has(normalized)) return false;
   return true;
 }
 
-// 六步凭证的字段完整性与轻量实证校验。
-// 任一子任务 passed=false、audit 空泛、concluded!==true 都视为「未圆满完成」，凭证不予登记。
-export function missing(args) {
+// 六步凭证的字段完整性与轻量实证校验（向后兼容单参调用 missing(args)）。
+// 任一子任务 passed=false、audit 空泛、concluded!==true 或启用的 customAuditItems 未通过都视为「未圆满完成」。
+export function missing(args, opts = {}) {
   const out = [];
   if (!args || typeof args !== 'object') return ['整个凭证'];
+
+  const minLen =
+    Number.isInteger(opts?.minAuditLength)
+      ? Math.max(4, Math.min(30, opts.minAuditLength))
+      : 8;
+
   const c = args.complexity;
   if (!c || typeof c !== 'object') out.push('complexity（复杂度前置判定）');
   else {
@@ -238,11 +387,11 @@ export function missing(args) {
         out.push('subtasks[' + i + ']（task/result/audit/passed）');
       } else if (!t.passed) {
         out.push('subtasks[' + i + '].passed=false（子任务审计未通过，须带审计结果回第 1 步循环）');
-      } else if (!isMeaningfulAuditText(t.audit)) {
+      } else if (!isMeaningfulAuditText(t.audit, minLen)) {
         out.push(
           'subtasks[' +
             i +
-            '].audit 内容过于空泛（须不少于 8 字且写明具体核验依据，禁止只填 ok/通过）'
+            `].audit 内容过于空泛（须不少于 ${minLen} 字且写明具体核验依据，禁止只填 ok/通过）`
         );
       }
     }
@@ -256,13 +405,54 @@ export function missing(args) {
     if (!firstSevenOk) out.push('audit[0..6]（前 7 条审计清单须全部为 true）');
     if (!eighthOk) out.push('audit[7]（第 8 条落地留痕须为 true，纯咨询无需落盘任务可填 "n/a"）');
   }
+
+  // 扩展审计项（customAuditItems，0 条启用时零额外要求，100% 向后兼容）
+  const enabledCustomItems = Array.isArray(opts?.customAuditItems)
+    ? opts.customAuditItems.filter((item) => item && item.enabled)
+    : [];
+  if (enabledCustomItems.length > 0) {
+    const submitted = Array.isArray(args.customAudit) ? args.customAudit : null;
+    if (!submitted) {
+      out.push(
+        `customAudit（已启用 ${enabledCustomItems.length} 条扩展审计清单，须逐条提供 { id, passed, evidence }）`
+      );
+    } else {
+      const byId = new Map();
+      for (const row of submitted) {
+        if (row && typeof row === 'object' && typeof row.id === 'string' && row.id.trim()) {
+          byId.set(row.id.trim().toLowerCase(), row);
+        }
+      }
+      for (const item of enabledCustomItems) {
+        const entry = byId.get(String(item.id || '').trim().toLowerCase());
+        if (!entry) {
+          out.push(`customAudit 缺少扩展审计项 "${item.id}"（${item.title}）`);
+          continue;
+        }
+        const passedOk = entry.passed === true || (item.allowNA === true && entry.passed === 'n/a');
+        if (!passedOk) {
+          out.push(
+            `customAudit["${item.id}"].passed 非法（${item.allowNA ? '须为 true 或 "n/a"' : '不允许 "n/a"，必须为 true'}）`
+          );
+          continue;
+        }
+        const requiredLen = entry.passed === 'n/a' ? Math.min(4, minLen) : minLen;
+        if (!isMeaningfulAuditText(entry.evidence, requiredLen)) {
+          out.push(
+            `customAudit["${item.id}"].evidence 实证不足（须不少于 ${requiredLen} 字写明核验依据）`
+          );
+        }
+      }
+    }
+  }
+
   if (args.concluded !== true) out.push('concluded（任务圆满完成才为 true）');
   return out;
 }
 
-// tools/pre-execute 代码级安全门禁：
+// tools/pre-execute 基础命令安全检测（保持原导出签名与行为完全兼容）：
 // 1. PowerShell 致命陷阱直接 deny；
-// 2. 删除/破坏性移动命令弹出 ask 审批（将删除双闸落到代码层）。
+// 2. 删除/破坏性移动命令返回 ask。
 export function checkCommandSafety(commandLine) {
   if (typeof commandLine !== 'string' || !commandLine.trim()) {
     return { kind: 'allow' };
@@ -312,15 +502,15 @@ export function checkCommandSafety(commandLine) {
   return { kind: 'allow' };
 }
 
-function receiptTool(state, teamGate) {
+function receiptTool(state, teamGate, resolveEffectiveSettings, diagStore, warn) {
   return {
     name: 'six_step_receipt',
     description:
-      '六步思考执行凭证（v1.4.0）：1是什么→2为什么→3怎么做→4任务划分→5执行→6审计，每步输出且第 6 步审计全部通过后、' +
+      '六步思考执行凭证（v1.5.0）：1是什么→2为什么→3怎么做→4任务划分→5执行→6审计，每步输出且第 6 步审计全部通过后、' +
       '给出最终答复之前必须调用。须完整填写「①复杂度前置判定 / ②路径选择 / ③六步逐项状态 / ' +
       '④第 4 步子任务逐项执行与具实证依据的审计结果 / ⑤第 6 步审计 8 条清单（前 7 条须 true，第 8 条落地留痕支持 true 或 "n/a"）/ ⑥任务是否圆满完成」。' +
-      '任一子任务 passed=false、audit 空泛或 concluded 不为 true 都会被 guard 拦回重做。' +
-      '若 complexity.verdict=复杂，guard 会核验本轮确实派生/复用了独立审计员 six-audit（防止只声明组队却单干或执行者自审）；' +
+      '若设置或项目 .six-step.json 启用了扩展审计项（第 9+ 条），还须在 customAudit 中逐条提交核验结果与实证。' +
+      '若 complexity.verdict=复杂，guard 会按 auditGateMode（strict 硬拦截 / warn 告警）核验本轮确实派生/复用了独立审计员 six-audit；' +
       '仅当任务是「改预设本身」的元任务例外时才可不组队，此时填 team.mode=meta-exception 并在 team.reason 写明理由。' +
       '这是内部凭证，不会作为答复正文呈现；每一步都要输出，七项状态全部必须 done（不可 skipped）。',
     parameters: {
@@ -364,7 +554,7 @@ function receiptTool(state, teamGate) {
               result: { type: 'string' },
               audit: {
                 type: 'string',
-                description: '必须给出具体核验依据（>=8 字，如读了哪些文件/跑了哪些测试/核对项），禁止只填 ok/通过。',
+                description: '必须给出具体核验依据（满足配置字数要求，默认 >=8 字），禁止只填 ok/通过。',
               },
               passed: { type: 'boolean' },
             },
@@ -378,6 +568,25 @@ function receiptTool(state, teamGate) {
               { type: 'boolean' },
               { type: 'string', const: 'n/a' },
             ],
+          },
+        },
+        customAudit: {
+          type: 'array',
+          description: '当设置或项目 .six-step.json 启用了自定义扩展审计清单（第 9+ 条）时，逐条提交核验结果与实证依据。',
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['id', 'passed', 'evidence'],
+            properties: {
+              id: { type: 'string' },
+              passed: {
+                oneOf: [
+                  { type: 'boolean', const: true },
+                  { type: 'string', const: 'n/a' },
+                ],
+              },
+              evidence: { type: 'string' },
+            },
           },
         },
         concluded: { type: 'boolean' },
@@ -410,27 +619,179 @@ function receiptTool(state, teamGate) {
     execute(args, exec) {
       const key = keyOf(exec?.agent);
       const st = getSlot(state, key);
-      const miss = missing(args);
+      const resolved = resolveEffectiveSettings(exec?.agent);
+      const effective = resolved.settings;
+
+      const miss = missing(args, {
+        minAuditLength: effective.minAuditLength,
+        customAuditItems: effective.customAuditItems,
+      });
       if (miss.length) {
         st.receipt = null;
+        diagStore.append({
+          kind: 'audit',
+          tool: 'six_step_receipt',
+          outcome: 'rejected',
+          source: 'receipt-validation',
+          workspaceApplied: resolved.workspaceApplied,
+          detail: '凭证字段校验未通过: ' + miss.join('；'),
+        });
         return Promise.resolve({
           accepted: false,
           message: '六步凭证不完整或审计依据不足，缺少：' + miss.join('、') + '。补全后重新调用。',
         });
       }
-      const gate = teamGate(exec?.agent, args);
-      if (!gate.ok) {
+
+      // 安全关键词强制升级核验：
+      // (a) 自声明 safetyKeyword=true 但 verdict='简单' → 逻辑自相矛盾，无论 strict/warn 一律必拒
+      if (args.complexity.safetyKeyword === true && args.complexity.verdict === '简单') {
         st.receipt = null;
+        const detail = 'complexity.safetyKeyword=true 时禁止将 verdict 判为「简单」，须强制升级为「复杂」';
+        diagStore.append({
+          kind: 'audit',
+          tool: 'six_step_receipt',
+          outcome: 'rejected',
+          source: 'safety-keyword-upgrade',
+          workspaceApplied: resolved.workspaceApplied,
+          detail,
+        });
         return Promise.resolve({
           accepted: false,
-          message:
-            '六步凭证被团队/独立审计硬门禁拒绝：' +
-            gate.reason +
-            '。请真用 subagent 走完团队路径并由 six-audit 独立审计后重新提交；若确属改预设本身的元任务例外，填 team.mode=meta-exception 并写明 reason。',
+          message: '六步凭证被安全关键词规则拒绝：' + detail + '。',
         });
       }
+
+      const warnNotes = [];
+
+      // (a2) complexityThreshold 运行时核验：命中复杂条目数 >= 生效阈值时不可判为「简单」
+      const triggeredCount = Array.isArray(args.complexity?.triggered)
+        ? args.complexity.triggered.length
+        : 0;
+      if (triggeredCount >= effective.complexityThreshold && args.complexity.verdict === '简单') {
+        const detail = `complexity.triggered 已命中 ${triggeredCount} 条，达到当前复杂度阈值（≥${effective.complexityThreshold} 条），须升级为 complexity.verdict="复杂"（不可判为「简单」）`;
+        if (effective.auditGateMode === 'warn') {
+          warn('[auditGateMode=warn] ' + detail);
+          diagStore.append({
+            kind: 'audit',
+            tool: 'six_step_receipt',
+            outcome: 'warn',
+            source: 'complexity-threshold',
+            workspaceApplied: resolved.workspaceApplied,
+            detail,
+          });
+          warnNotes.push(detail);
+        } else {
+          st.receipt = null;
+          diagStore.append({
+            kind: 'audit',
+            tool: 'six_step_receipt',
+            outcome: 'rejected',
+            source: 'complexity-threshold',
+            workspaceApplied: resolved.workspaceApplied,
+            detail,
+          });
+          return Promise.resolve({
+            accepted: false,
+            message: '六步凭证被复杂度阈值门禁拒绝：' + detail + '。请按复杂/标准路径重新执行后提交凭证。',
+          });
+        }
+      }
+
+      // (b) 本轮用户消息命中安全关键词却把 verdict 判为「简单」
+      const fb = state.get(FALLBACK);
+      const matchedKws =
+        st.matchedSafetyKeywords.length > 0
+          ? st.matchedSafetyKeywords
+          : (fb?.matchedSafetyKeywords ?? []);
+
+      if (matchedKws.length > 0 && args.complexity.verdict === '简单') {
+        const kwText = matchedKws.join(', ');
+        const detail = `本轮用户输入命中安全关键词 [${kwText}]，应强制升级为 complexity.verdict="复杂"（不可判为「简单」）`;
+        if (effective.auditGateMode === 'warn') {
+          warn('[auditGateMode=warn] ' + detail);
+          diagStore.append({
+            kind: 'audit',
+            tool: 'six_step_receipt',
+            outcome: 'warn',
+            source: 'safety-keyword-upgrade',
+            workspaceApplied: resolved.workspaceApplied,
+            detail,
+          });
+          warnNotes.push(detail);
+        } else {
+          st.receipt = null;
+          diagStore.append({
+            kind: 'audit',
+            tool: 'six_step_receipt',
+            outcome: 'rejected',
+            source: 'safety-keyword-upgrade',
+            workspaceApplied: resolved.workspaceApplied,
+            detail,
+          });
+          return Promise.resolve({
+            accepted: false,
+            message: '六步凭证被安全关键词强制升级门禁拒绝：' + detail + '。请按复杂/标准路径重新执行后提交凭证。',
+          });
+        }
+      }
+
+      // (c) 独立审计门禁（支持 strict / warn）
+      const gate = teamGate(exec?.agent, args);
+      if (!gate.ok) {
+        if (effective.auditGateMode === 'warn') {
+          warn('[auditGateMode=warn] 独立审计门禁告警放行: ' + gate.reason);
+          diagStore.append({
+            kind: 'audit',
+            tool: 'six_step_receipt',
+            outcome: 'warn',
+            source: 'team-gate',
+            workspaceApplied: resolved.workspaceApplied,
+            detail: gate.reason,
+          });
+          st.warnedTeamGateThisTurn = true;
+          warnNotes.push(gate.reason);
+        } else {
+          st.receipt = null;
+          diagStore.append({
+            kind: 'audit',
+            tool: 'six_step_receipt',
+            outcome: 'rejected',
+            source: 'team-gate',
+            workspaceApplied: resolved.workspaceApplied,
+            detail: gate.reason,
+          });
+          return Promise.resolve({
+            accepted: false,
+            message:
+              '六步凭证被团队/独立审计硬门禁拒绝：' +
+              gate.reason +
+              '。请真用 subagent 走完团队路径并由 six-audit 独立审计后重新提交；若确属改预设本身的元任务例外，填 team.mode=meta-exception 并写明 reason。',
+          });
+        }
+      }
+
       st.receipt = args;
       st.circuitBroken = false;
+
+      if (warnNotes.length > 0) {
+        return Promise.resolve({
+          accepted: true,
+          message:
+            '⚠️ [auditGateMode=warn 告警放行] 六步执行凭证已登记，但存在门禁告警：' +
+            warnNotes.join('；') +
+            '。已写入诊断日志，允许给出最终答复。',
+        });
+      }
+
+      diagStore.append({
+        kind: 'audit',
+        tool: 'six_step_receipt',
+        outcome: 'accepted',
+        source: effective.auditGateMode,
+        workspaceApplied: resolved.workspaceApplied,
+        detail: `verdict=${args.complexity.verdict}, path=${args.path}, subtasks=${args.subtasks.length}`,
+      });
+
       return Promise.resolve({
         accepted: true,
         message: '六步执行凭证已登记，任务圆满完成，允许给出最终答复。',
@@ -441,29 +802,166 @@ function receiptTool(state, teamGate) {
 
 export function apply(ctx, config = {}) {
   const state = new WeakMap();
+  const settingsStore = new SixStepSettingsStore(config?.settingsPath);
+  const diagStore = new SixStepDiagnosticsStore(
+    config?.diagnosticsPath || defaultDiagnosticsPath(settingsStore.path)
+  );
+  const workspaceLoader = new WorkspaceConfigLoader();
+
   const warn = (msg) => {
     try {
       ctx.logger?.warn?.('[six-step-guard] ' + msg);
     } catch {}
   };
-  const maxRetries = Math.max(
+
+  const fallbackMaxRetries = Math.max(
     1,
     Number.parseInt(String(config?.maxRetries ?? process.env.SIX_STEP_MAX_RETRIES ?? '3'), 10) || 3
   );
+
+  function resolveEffectiveSettings(agent) {
+    const globalSettings = settingsStore.read();
+    const workspaceDir = resolveWorkspaceDir(ctx, agent);
+    if (!workspaceDir) {
+      return {
+        settings: globalSettings,
+        globalSettings,
+        workspaceDir: null,
+        configPath: null,
+        workspaceApplied: false,
+        appliedKeys: [],
+        blockedOverrides: [],
+        error: null,
+      };
+    }
+    const loaded = workspaceLoader.load(workspaceDir);
+    const merged = mergeWorkspaceSettings(globalSettings, loaded.overlay, loaded);
+
+    // P2-5：工作区配置解析异常或存在越权降级拦截时，写入去重后的 kind:'workspace' 诊断记录
+    if (merged.error || (Array.isArray(merged.blockedOverrides) && merged.blockedOverrides.length > 0)) {
+      try {
+        const st = getSlot(state, keyOf(agent));
+        const issueKey =
+          (merged.configPath || merged.workspaceDir || '') +
+          '|' +
+          (merged.error || '') +
+          '|' +
+          (merged.blockedOverrides || []).map((b) => b.key).join(',');
+        if (!st.loggedWorkspaceIssues.has(issueKey)) {
+          st.loggedWorkspaceIssues.add(issueKey);
+          const detail = merged.error
+            ? merged.error
+            : '已拦截越权降级：' + merged.blockedOverrides.map((b) => `${b.key}(${b.reason})`).join('；');
+          diagStore.append({
+            kind: 'workspace',
+            tool: 'policy-engine',
+            outcome: merged.error ? 'error' : 'warn',
+            source: 'workspace-config',
+            workspaceApplied: merged.workspaceApplied,
+            detail,
+          });
+        }
+      } catch {}
+    }
+
+    return {
+      ...merged,
+      globalSettings,
+    };
+  }
+
+  function resolveEffectiveMaxRetries(resolved) {
+    if (
+      resolved?.workspaceApplied &&
+      Array.isArray(resolved.appliedKeys) &&
+      resolved.appliedKeys.includes('maxRetries')
+    ) {
+      return resolved.settings.maxRetries;
+    }
+    if (settingsStore.hasExplicitKey('maxRetries')) {
+      return resolved.settings.maxRetries;
+    }
+    return fallbackMaxRetries;
+  }
+
   const teamGate = makeTeamGate(ctx, state);
 
-  ctx.tools.register(receiptTool(state, teamGate));
+  ctx.tools.register(receiptTool(state, teamGate, resolveEffectiveSettings, diagStore, warn));
 
-  // 优化 #4：tools/pre-execute 代码级拦截 PowerShell 致命陷阱（deny）与删除/移动命令（ask）。
+  // v1.5.0：仅对顶层 Lead 注入单条完整运行时策略摘要（通过 ctx.inject 消除 systemPrompt 加载竞态）。
+  const registerRoleModelContext = (targetCtx) => {
+    try {
+      const systemPrompt =
+        (typeof targetCtx?.get === 'function' ? targetCtx.get('systemPrompt') : undefined)
+        ?? targetCtx?.systemPrompt;
+      if (systemPrompt && typeof systemPrompt.context === 'function') {
+        systemPrompt.context({
+          name: 'six-step:role-models',
+          order: 121,
+          interpolate: false,
+          text: (context) => {
+            try {
+              if (!context?.agent || isTeammate(ctx, context.agent)) return '';
+              const resolved = resolveEffectiveSettings(context.agent);
+              const st = state.get(keyOf(context.agent));
+              const fb = state.get(FALLBACK);
+              const matchedSafetyKeywords =
+                st?.matchedSafetyKeywords?.length > 0
+                  ? st.matchedSafetyKeywords
+                  : (fb?.matchedSafetyKeywords ?? []);
+              return formatRuntimePromptSummary(resolved.settings, resolved, {
+                matchedSafetyKeywords,
+                effectiveMaxRetries: resolveEffectiveMaxRetries(resolved),
+              });
+            } catch {
+              return '';
+            }
+          },
+        });
+      }
+    } catch (error) {
+      warn('systemPrompt.context registration error: ' + (error?.message ?? String(error)));
+    }
+  };
+
+  if (typeof ctx.inject === 'function') {
+    ctx.inject(['systemPrompt'], (spCtx) => {
+      registerRoleModelContext(spCtx);
+    });
+  } else {
+    registerRoleModelContext(ctx);
+  }
+
+  // tools/pre-execute 统一策略裁决：
+  // PS 致命陷阱(deny) > customDenyPatterns(deny) > protectedPaths(Shell+FS均deny) > deleteGuardMode(ask/deny/off)
   ctx.on('tools/pre-execute', (exec, next) => {
     try {
-      const toolName = String(exec?.name || '').toLowerCase();
-      if (SHELL_TOOL_NAMES.has(toolName)) {
-        const cmd = exec?.arguments?.command ?? exec?.arguments?.script ?? '';
-        const safety = checkCommandSafety(cmd);
-        if (safety.kind === 'deny' || safety.kind === 'ask') {
-          return safety;
-        }
+      const resolved = resolveEffectiveSettings(exec?.agent);
+      const decision = evaluatePreExecutePolicy(
+        exec,
+        resolved.settings,
+        resolved.workspaceDir,
+        checkCommandSafety
+      );
+      if (decision && (decision.kind === 'deny' || decision.kind === 'ask')) {
+        diagStore.append({
+          kind: 'guard',
+          tool: String(exec?.name || ''),
+          outcome: decision.kind,
+          source: decision.meta?.source || 'policy',
+          workspaceApplied: resolved.workspaceApplied,
+          detail: decision.reason || '',
+        });
+        return decision.displayReason
+          ? {
+              kind: decision.kind,
+              reason: decision.reason,
+              displayReason: decision.displayReason,
+            }
+          : {
+              kind: decision.kind,
+              reason: decision.reason,
+            };
       }
     } catch (error) {
       warn('tools/pre-execute error: ' + (error?.message ?? String(error)));
@@ -471,7 +969,380 @@ export function apply(ctx, config = {}) {
     return next();
   });
 
-  // 优化 #3：追踪本轮实际派生/复用的 subagent（特别是独立审计员 six-audit）。
+  // tools/execute：按六步角色类落地模型配置、roleExtraPrompts / customAuditItems 注入，并默认严格跟随 Lead 主会话模型。
+  ctx.on('tools/execute', async (exec, next) => {
+    const toolName = String(exec?.name || '').toLowerCase();
+    const args = exec?.arguments && typeof exec.arguments === 'object' ? exec.arguments : {};
+
+    if (toolName === 'subagent' || toolName === 'subagent_fork') {
+      const role = resolveSixStepRole(args);
+      if (!role) return next();
+
+      const resolved = resolveEffectiveSettings(exec?.agent);
+      const settings = resolved.settings;
+      const subName = typeof args.name === 'string' ? args.name.trim() : '';
+      const injection = buildSubagentPromptInjection(role, settings, args.prompt ?? '');
+      const subagents =
+        (typeof ctx.get === 'function' ? ctx.get('subagents') : undefined) ?? ctx.subagents;
+      const parent = exec?.agent;
+
+      const buildSpec = (agentOptions, promptText) => {
+        const providerName = toolName === 'subagent_fork' ? 'fork' : 'spawn';
+        const agentPreset =
+          typeof args.agent_preset === 'string' && args.agent_preset.trim().length > 0
+            ? args.agent_preset.trim()
+            : undefined;
+        const maxDepth =
+          typeof subagents?.resolveMaxDepth === 'function'
+            ? subagents.resolveMaxDepth(undefined)
+            : undefined;
+        const childName =
+          typeof args.name === 'string' && args.name.trim().length > 0
+            ? args.name.trim()
+            : undefined;
+
+        return {
+          provider: providerName,
+          label: String(args.description ?? ''),
+          ...(childName !== undefined ? { name: childName } : {}),
+          prompt: [{ type: 'text', text: String(promptText ?? '') }],
+          parent,
+          ...(agentPreset !== undefined ? { agentPreset } : {}),
+          ...(agentOptions !== undefined ? { agentOptions } : {}),
+          ...(maxDepth !== undefined ? { maxDepth } : {}),
+          signal: exec.signal,
+          delivery: 'parent',
+        };
+      };
+
+      // P1-1 & P1-3：若 Lead 显式传入 provider / model / reasoning_effort：
+      //   - 无需注入补充指令/扩展审计项时，直接放行 next() 不覆盖；
+      //   - 需要注入时，严格校验白名单与完整性后通过 startActivation 落地显式模型 + 注入指令，不合规退回 next() 交由原生校验。
+      if (hasExplicitModelRequest(args)) {
+        const explicitProvider = typeof args.provider === 'string' ? args.provider.trim() : '';
+        const explicitModel = typeof args.model === 'string' ? args.model.trim() : '';
+        const explicitEffort =
+          typeof args.reasoning_effort === 'string' ? args.reasoning_effort.trim() : '';
+
+        if (
+          injection.injected &&
+          subagents &&
+          typeof subagents.startActivation === 'function' &&
+          canSafelyStartExplicitModel(ctx, parent, explicitProvider, explicitModel)
+        ) {
+          const explicitAgentOptions = {
+            provider: explicitProvider,
+            model: explicitModel,
+            reasoningEffort: explicitEffort || undefined,
+          };
+          exec.signal?.throwIfAborted?.();
+          const started = await subagents.startActivation(
+            buildSpec(explicitAgentOptions, injection.prompt)
+          );
+          diagStore.append({
+            kind: 'route',
+            tool: toolName,
+            role,
+            subagentName: started?.name || subName,
+            outcome: 'explicit-override',
+            source: 'explicit',
+            provider: explicitProvider,
+            model: explicitModel,
+            reasoningEffort: explicitEffort,
+            fallback: false,
+            injectedPrompt: true,
+            workspaceApplied: resolved.workspaceApplied,
+            detail: '按 Lead 显式指定模型启动并已注入角色补充指令/扩展审计清单',
+          });
+          return {
+            isError: false,
+            value: { kind: 'activation', name: started.name },
+            content: [{ type: 'text', text: `started subagent ${started.name}` }],
+          };
+        }
+
+        diagStore.append({
+          kind: 'route',
+          tool: toolName,
+          role,
+          subagentName: subName,
+          outcome: 'explicit-override',
+          source: 'explicit',
+          provider: explicitProvider,
+          model: explicitModel,
+          reasoningEffort: explicitEffort,
+          fallback: false,
+          injectedPrompt: false,
+          workspaceApplied: resolved.workspaceApplied,
+          detail: injection.injected
+            ? 'Lead 显式模型参数未满足白名单/完整性校验，退回原生 tool-subagent 处理'
+            : 'Lead 显式指定临时模型参数，直接放行不覆盖',
+        });
+        return next();
+      }
+
+      const route = getRoleModel(settings, role);
+      const routeSource =
+        resolved.workspaceApplied &&
+        Array.isArray(resolved.overriddenRoleModels) &&
+        resolved.overriddenRoleModels.includes(role)
+          ? 'workspace'
+          : 'global';
+
+      if (route !== null) {
+        if (!subagents || typeof subagents.startActivation !== 'function' || !parent) {
+          return next();
+        }
+        // P1-2b：未指定 reasoningEffort 时显式传递 undefined，避免同模型场景下泄漏父级 reasoningEffort。
+        const agentOptions = {
+          provider: route.provider,
+          model: route.model,
+          reasoningEffort: route.reasoningEffort || undefined,
+        };
+
+        exec.signal?.throwIfAborted?.();
+        try {
+          const started = await subagents.startActivation(buildSpec(agentOptions, injection.prompt));
+          diagStore.append({
+            kind: 'route',
+            tool: toolName,
+            role,
+            subagentName: started?.name || subName,
+            outcome: 'routed',
+            source: routeSource,
+            provider: route.provider,
+            model: route.model,
+            reasoningEffort: route.reasoningEffort || '',
+            fallback: false,
+            injectedPrompt: injection.injected,
+            workspaceApplied: resolved.workspaceApplied,
+            detail: `按角色配置路由至 ${route.provider}/${route.model}`,
+          });
+          return {
+            isError: false,
+            value: { kind: 'activation', name: started.name },
+            content: [{ type: 'text', text: `started subagent ${started.name}` }],
+          };
+        } catch (error) {
+          if (isSystemControlError(error, exec.signal)) {
+            throw error;
+          }
+          const errMsg = error instanceof Error ? error.message : String(error);
+          const routeLabel =
+            `${route.provider}/${route.model}` +
+            (route.reasoningEffort ? ` (${route.reasoningEffort})` : '');
+
+          if (settings.fallbackToLead !== false) {
+            warn(
+              `角色 six-${role} 配置的模型 "${routeLabel}" 启动失败（${errMsg}），已自动回退至主会话（Lead）模型。`
+            );
+            exec.signal?.throwIfAborted?.();
+            const fallbackStarted = await subagents.startActivation(
+              buildSpec(undefined, injection.prompt)
+            );
+            diagStore.append({
+              kind: 'route',
+              tool: toolName,
+              role,
+              subagentName: fallbackStarted?.name || subName,
+              outcome: 'fallback',
+              source: routeSource,
+              provider: route.provider,
+              model: route.model,
+              reasoningEffort: route.reasoningEffort || '',
+              fallback: true,
+              injectedPrompt: injection.injected,
+              workspaceApplied: resolved.workspaceApplied,
+              detail: `回退至 Lead 主会话模型（原错误: ${errMsg}）`,
+            });
+            return {
+              isError: false,
+              value: { kind: 'activation', name: fallbackStarted.name },
+              content: [{ type: 'text', text: `started subagent ${fallbackStarted.name}` }],
+              additionalContexts: [
+                notice(
+                  `【六步思考 · 模型路由自动回退】角色 six-${role} 配置的模型 "${routeLabel}" 不可用（原因：${errMsg}），已自动回退至主会话（Lead）模型启动子智能体 ${fallbackStarted.name}。如需调整，请前往 DSH「设置 → 六步思考」检查模型配置。`,
+                  `six-step model fallback · six-${role}`
+                ),
+              ],
+            };
+          }
+
+          diagStore.append({
+            kind: 'route',
+            tool: toolName,
+            role,
+            subagentName: subName,
+            outcome: 'error',
+            source: routeSource,
+            provider: route.provider,
+            model: route.model,
+            reasoningEffort: route.reasoningEffort || '',
+            fallback: false,
+            injectedPrompt: injection.injected,
+            workspaceApplied: resolved.workspaceApplied,
+            detail: `模型不可用且关闭回退: ${errMsg}`,
+          });
+
+          const message =
+            `【六步思考 · 角色模型启动失败】角色 six-${role} 配置的模型 "${routeLabel}" 不可用（原因：${errMsg}），且当前已关闭自动回退。` +
+            '请前往 DSH「设置 → 六步思考」检查该角色的模型配置，或开启「所选模型不可用时自动回退至主会话（Lead）」。';
+          return {
+            isError: true,
+            error: {
+              message,
+              ...(error && typeof error === 'object' && typeof error.code === 'string'
+                ? { info: { name: String(error.name || 'Error'), code: error.code } }
+                : {}),
+            },
+            content: [{ type: 'text', text: `Error: ${message}` }],
+          };
+        }
+      }
+
+      // 未配置角色模型（默认跟随 Lead）：
+      // 若全局设置了 subagentModelSelection.defaultRoute 或存在 roleExtraPrompts / customAuditItems 注入，
+      // 则直调 startActivation（省略 agentOptions）保卫跟随 Lead 并落实提示词注入。
+      let globalDefaultRoute;
+      try {
+        const modelSel =
+          (typeof ctx.get === 'function' ? ctx.get('subagentModelSelection') : undefined)
+          ?? ctx.subagentModelSelection;
+        globalDefaultRoute = modelSel?.defaultRoute?.();
+      } catch {}
+
+      if (
+        (globalDefaultRoute || injection.injected) &&
+        !hasExplicitModelRequest(args) &&
+        subagents &&
+        typeof subagents.startActivation === 'function' &&
+        parent
+      ) {
+        exec.signal?.throwIfAborted?.();
+        const started = await subagents.startActivation(buildSpec(undefined, injection.prompt));
+        diagStore.append({
+          kind: 'route',
+          tool: toolName,
+          role,
+          subagentName: started?.name || subName,
+          outcome: 'follow-lead',
+          source: 'lead',
+          fallback: false,
+          injectedPrompt: injection.injected,
+          workspaceApplied: resolved.workspaceApplied,
+          detail: injection.injected
+            ? '跟随 Lead 主会话模型并已注入角色指令/扩展审计清单'
+            : '已拦截全局 defaultModel，保卫跟随 Lead 主会话模型',
+        });
+        return {
+          isError: false,
+          value: { kind: 'activation', name: started.name },
+          content: [{ type: 'text', text: `started subagent ${started.name}` }],
+        };
+      }
+
+      diagStore.append({
+        kind: 'route',
+        tool: toolName,
+        role,
+        subagentName: subName,
+        outcome: 'follow-lead',
+        source: 'lead',
+        fallback: false,
+        injectedPrompt: false,
+        workspaceApplied: resolved.workspaceApplied,
+        detail: '默认跟随 Lead 主会话模型',
+      });
+      return next();
+    }
+
+    // 复用已有六步子智能体时，按最新生效配置同步其模型（全段容错，绝不阻断 send_message）。
+    if (toolName === 'send_message') {
+      try {
+        const targetRaw = String(args?.to ?? args?.target ?? args?.agent ?? args?.name ?? '').trim();
+        const role = targetRaw ? resolveSixStepRole({ name: targetRaw }) : null;
+        const subagents =
+          (typeof ctx.get === 'function' ? ctx.get('subagents') : undefined) ?? ctx.subagents;
+        const parent = exec?.agent;
+
+        if (
+          role &&
+          parent &&
+          subagents &&
+          typeof subagents.resolveName === 'function' &&
+          typeof subagents.selectModel === 'function'
+        ) {
+          const resolved = resolveEffectiveSettings(parent);
+          const settings = resolved.settings;
+          const route = getRoleModel(settings, role);
+          let desiredSelection = null;
+          let syncSource = 'lead';
+          if (route) {
+            syncSource =
+              resolved.workspaceApplied &&
+              Array.isArray(resolved.overriddenRoleModels) &&
+              resolved.overriddenRoleModels.includes(role)
+                ? 'workspace'
+                : 'global';
+            desiredSelection = route.reasoningEffort
+              ? { provider: route.provider, model: route.model, reasoningEffort: route.reasoningEffort }
+              : { provider: route.provider, model: route.model };
+          } else {
+            const parentSel = parent?.model?.current?.();
+            if (
+              parentSel &&
+              typeof parentSel.provider === 'string' &&
+              parentSel.provider.trim() &&
+              typeof parentSel.model === 'string' &&
+              parentSel.model.trim()
+            ) {
+              desiredSelection = parentSel.reasoningEffort
+                ? {
+                    provider: parentSel.provider,
+                    model: parentSel.model,
+                    reasoningEffort: parentSel.reasoningEffort,
+                  }
+                : { provider: parentSel.provider, model: parentSel.model };
+            }
+          }
+
+          if (desiredSelection) {
+            const childId = await subagents.resolveName(parent, targetRaw, exec.signal);
+            if (childId && childId !== parent.id) {
+              await subagents.selectModel(
+                childId,
+                desiredSelection,
+                { kind: 'ancestor', agent: parent },
+                exec.signal
+              );
+              diagStore.append({
+                kind: 'route',
+                tool: 'send_message',
+                role,
+                subagentName: targetRaw,
+                outcome: 'synced',
+                source: syncSource,
+                provider: desiredSelection.provider,
+                model: desiredSelection.model,
+                reasoningEffort: desiredSelection.reasoningEffort || '',
+                fallback: false,
+                injectedPrompt: false,
+                workspaceApplied: resolved.workspaceApplied,
+                detail: `复用子智能体模型已同步至 ${desiredSelection.provider}/${desiredSelection.model}`,
+              });
+            }
+          }
+        }
+      } catch (error) {
+        warn('send_message model sync skipped: ' + (error?.message ?? String(error)));
+      }
+      return next();
+    }
+
+    return next();
+  });
+
+  // 追踪本轮实际派生/复用的 subagent（特别是独立审计员 six-audit）。
   ctx.on('tools/result', (exec, result) => {
     try {
       if (result?.isError) return;
@@ -502,9 +1373,22 @@ export function apply(ctx, config = {}) {
     }
   });
 
-  // 真实用户输入开启新一轮：清空上一轮凭证、重做计数与本轮子智能体记录（保留跨轮可复用的 everSpawned*）。
+  // 真实用户输入开启新一轮：清空上一轮凭证、重做计数与本轮子智能体记录，并扫描本轮用户消息的安全关键词。
   ctx.on('agent/pre-step', ({ agent, messages }, next) => {
     if (Array.isArray(messages) && messages.some((m) => m?.source?.kind === 'user')) {
+      let matchedKeywords = [];
+      try {
+        const resolved = resolveEffectiveSettings(agent);
+        const userText = messages
+          .filter((m) => m?.source?.kind === 'user')
+          .map(extractMessageText)
+          .filter(Boolean)
+          .join('\n');
+        if (userText) {
+          matchedKeywords = findMatchedSafetyKeywords(userText, resolved.settings);
+        }
+      } catch {}
+
       const resetSlot = (slot) => {
         slot.receipt = null;
         slot.retries = 0;
@@ -512,6 +1396,9 @@ export function apply(ctx, config = {}) {
         slot.spawnedSubagents = [];
         slot.reusedSubagentThisTurn = false;
         slot.invokedAuditThisTurn = false;
+        slot.matchedSafetyKeywords = [...matchedKeywords];
+        slot.warnedTeamGateThisTurn = false;
+        slot.loggedWorkspaceIssues = new Set();
       };
       resetSlot(getSlot(state, keyOf(agent)));
       resetSlot(getSlot(state, FALLBACK));
@@ -547,21 +1434,41 @@ export function apply(ctx, config = {}) {
             st.invokedAuditThisTurn = true;
             fb.invokedAuditThisTurn = false;
           }
+          if (fb.warnedTeamGateThisTurn) {
+            st.warnedTeamGateThisTurn = true;
+            fb.warnedTeamGateThisTurn = false;
+          }
         }
       }
 
+      const resolved = resolveEffectiveSettings(agent);
+      const effective = resolved.settings;
+      const maxRetries = resolveEffectiveMaxRetries(resolved);
+
       if (st.receipt) {
         const gate = teamGate(agent, st.receipt);
-        if (gate.ok) {
+        if (gate.ok || effective.auditGateMode === 'warn') {
+          if (!gate.ok && effective.auditGateMode === 'warn' && !st.warnedTeamGateThisTurn) {
+            warn('[auditGateMode=warn] turn-stopping 独立审计门禁告警放行: ' + gate.reason);
+            diagStore.append({
+              kind: 'audit',
+              tool: 'agent/turn-stopping',
+              outcome: 'warn',
+              source: 'team-gate',
+              workspaceApplied: resolved.workspaceApplied,
+              detail: gate.reason,
+            });
+            st.warnedTeamGateThisTurn = true;
+          }
           st.receipt = null;
           st.retries = 0;
           st.circuitBroken = false;
           return;
         }
-        st.receipt = null; // 门禁不通过 → 当作无凭证拦回重做
+        st.receipt = null; // strict 门禁不通过 → 当作无凭证拦回重做
       }
 
-      // 优化 #5：软熔断已触发过一次且模型已按要求输出人工接管汇报 → 放行收工等待主人裁决。
+      // 软熔断已触发过一次且模型已按要求输出人工接管汇报 → 放行收工等待主人裁决。
       if (st.circuitBroken) {
         st.retries = 0;
         st.circuitBroken = false;
@@ -596,7 +1503,7 @@ export function apply(ctx, config = {}) {
             '【EXECUTE】执行（每个子任务的执行结果）' +
             '【AUDIT】审计（每个子任务按 8 条清单逐项勾选 + 总审计结论，前 7 条全 true，第 8 条落地留痕支持 true 或 "n/a"）。' +
             '六格之外：①复杂度前置判定 → ②路径选择 也要输出；若审计不满足，带审计结果回第 1 步循环，直到任务圆满完成；' +
-            '然后在最终答复前调用 six_step_receipt 把每一环结果填全（steps 七项全 done、subtasks 逐项 passed=true 且 audit 写明具体核验依据、concluded=true）。' +
+            `然后在最终答复前调用 six_step_receipt 把每一环结果填全（steps 七项全 done、subtasks 逐项 passed=true 且 audit 写明具体核验依据 ≥${effective.minAuditLength} 字、concluded=true）。` +
             '若判定为复杂，必须真的走团队路径（默认推荐 team-3：six-plan→six-execute→six-audit，或 team-6：six-what~six-audit）并由独立审计员 six-audit 完成审计；' +
             '若确属改预设本身的元任务例外，须在凭证 team.mode=meta-exception 写明 reason。' +
             `这是第 ${st.retries} / ${maxRetries} 次拦截（满 ${maxRetries} 次将触发软熔断交由主人接管）。`,

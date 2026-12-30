@@ -1,15 +1,21 @@
 {
   "name": "dsh-six-step",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "type": "module",
-  "main": "./guard.js",
+  "main": "./settings-host.js",
   "exports": {
-    ".": "./guard.js",
+    ".": "./settings-host.js",
+    "./guard": "./guard.js",
     "./guard.js": "./guard.js",
+    "./host": "./settings-host.js",
+    "./settings-store.js": "./settings-store.js",
+    "./policy-engine.js": "./policy-engine.js",
+    "./diagnostics-store.js": "./diagnostics-store.js",
+    "./client": "./client.js",
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },
-  "description": "六步思考 agent preset v1.4.1 (是什么→为什么→怎么做→任务划分→执行→审计): 含轻量折叠输出、team-3/team-6 双档团队与模型分层、独立审计员 six-audit 真核验、tools/pre-execute 删除/PS陷阱代码硬拦截、3轮软熔断人工接管与审计第8条 n/a 支持; meta-task edits to this preset stay single-agent with no team. v1.4.1: 适配 DSH 0.4.0-rc.1，移除已不存在的 delegation/workflow 配置，subagent 三件套改为顶层配置。",
+  "description": "六步思考 agent preset v1.5.0 (是什么→为什么→怎么做→任务划分→执行→审计): DSH 设置侧边栏「六步思考」5 分页签控制台，支持 7 类角色独立模型/推理强度/零Token探测/角色补充指令、团队与复杂度阈值、审计严格度与扩展清单(第9+条)、删除守卫三态/自定义安全词/高危保护路径/ReDoS防护黑名单正则、项目级 .six-step.json 安全单调覆写、最近50条脱敏路由诊断、内置/自定义情景模板与JSON导入导出。",
   "license": "MIT",
   "author": "sweeete",
   "repository": {
@@ -18,13 +24,28 @@
   },
   "files": [
     "guard.js",
+    "settings-store.js",
+    "policy-engine.js",
+    "diagnostics-store.js",
+    "settings-host.js",
+    "client.js",
     "cordis.patch.yml",
     "README.md",
     "LICENSE"
   ],
   "dsh": {
+    "manifestVersion": 1,
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-api-remotes",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
     }
   }
 }
